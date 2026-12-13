@@ -1,0 +1,12 @@
+name: Rubygem Push
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - '*'
+jobs:
+  build:
+    uses: tdegrunt/_workflows/.github/workflows/gem-push.yml@main
+    with:
+      public: true
+    secrets: inherit

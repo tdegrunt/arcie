@@ -1,0 +1,11 @@
+require "minitest/autorun"
+require "active_record"
+require "active_support"
+require "active_support/core_ext"
+require "active_support/test_case"
+require "benchmark"
+require "stringio"
+require "debug"
+
+require "arcie"
+require "models"
