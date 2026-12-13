@@ -7,6 +7,11 @@ on:
 jobs:
   build:
     uses: tdegrunt/_workflows/.github/workflows/gem-push.yml@main
+    # What the shared workflow needs, which the repository's default (read) doesn't give it:
+    # writing to GitHub Packages
+    permissions:
+      contents: read
+      packages: write
     with:
       public: true
     secrets: inherit
