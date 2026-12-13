@@ -14,13 +14,14 @@ class ImporterTest < ActiveSupport::TestCase
 
   test "a unique index on an expression isn't a uniqueness candidate, nor does it stop an importer" do
     connection = BinLocation.connection
-    connection.add_index :bin_locations, "location_id, lower(name)", unique: true, name: "index_bin_locations_on_lower_name"
+    skip "MariaDB has no indexes on expressions" if connection.respond_to?(:mariadb?) && connection.mariadb?
+    connection.add_index :bin_locations, "location_id, (lower(name))", unique: true, name: "index_bin_locations_on_lower_name"
     importer = Arcie::Importer.new(BinLocation)
 
     assert_equal [[:location_id, :name]], importer.send(:automatic_unique_by, BinLocation)
     assert_equal %i[location_id name], importer.send(:automatic_nested_unique_by, BinLocation, :location_id)
   ensure
-    connection.remove_index :bin_locations, name: "index_bin_locations_on_lower_name"
+    connection.remove_index :bin_locations, name: "index_bin_locations_on_lower_name", if_exists: true
   end
 
   test "imports with no matching headers will raise an error" do
@@ -502,6 +503,55 @@ class ImporterTest < ActiveSupport::TestCase
     assert_equal 1, importer.imported_count
   end
 
+  # Where the database has no conflict target (MySQL, MariaDB), new rows are inserted rather
+  # than upserted, so this fails as it does where it has one, instead of updating that record
+  test "a new row that clashes with another record's unique key the importer doesn't match by fails on its row, and changes no record" do
+    io = create_io <<~CSV
+      number,name
+      IPHONE15,iPhone 15
+      IPHONE13,iPhone 13 renamed
+    CSV
+    importer = Arcie::Importer.new(Product, unique_by: [:id])
+
+    error = assert_raise(Arcie::RowError) { importer.import(io) }
+
+    assert_equal 2, error.row_number
+    assert_kind_of ActiveRecord::RecordNotUnique, error.cause
+    assert_equal "iPhone 13", @iphone13.reload.name
+    assert_equal 3, Product.count
+  end
+
+  test "new rows get their records' ids, found by another uniqueness candidate where the database doesn't return them" do
+    io = create_io <<~CSV
+      location_id,name
+      #{@location.id},A-01
+      #{@location.id},A-02
+      #{@location.id},A-03
+    CSV
+    importer = Arcie::Importer.new(BinLocation)
+    importer.import(io)
+
+    expected = BinLocation.where(name: %w[A-01 A-02 A-03]).order(:name).pluck(:id)
+    assert_equal expected, (1..3).map { |row_number| importer.result[row_number][:id] }
+    assert_equal [true] * 3, (1..3).map { |row_number| importer.result[row_number][:inserted] }
+  end
+
+  test "new rows without a uniqueness candidate but their id get their records' ids, and existing ones keep theirs" do
+    io = create_io <<~CSV
+      id,number,name
+      ,IPHONE15,iPhone 15
+      #{@iphone13.id},IPHONE13,iPhone 13 mini
+      ,IPHONE16,iPhone 16
+    CSV
+    importer = Arcie::Importer.new(Product, unique_by: [:id])
+    importer.import(io)
+
+    assert_equal [Product.find_by!(number: "IPHONE15").id, @iphone13.id, Product.find_by!(number: "IPHONE16").id],
+      (1..3).map { |row_number| importer.result[row_number][:id] }
+    assert_equal [true, false, true], (1..3).map { |row_number| importer.result[row_number][:inserted] }
+    assert_equal "iPhone 13 mini", @iphone13.reload.name
+  end
+
   test "deny restricts columns by name, wildcard and regexp" do
     importer = Arcie::Importer.new(Orders::SalesOrder, deny: [:id, :state, /\Aaccount_(?!id)/, "*_country_code", :order_line_product_id])
 
@@ -876,7 +926,7 @@ class ImporterTest < ActiveSupport::TestCase
 
     assert_equal %w[A-00 A-01 A-02], csv.map { |row| row["name"] }
     assert_equal [@location.id] * 3, csv.map { |row| row["location_id"] }
-    assert_empty queries.grep(/FROM "locations"/)
+    assert_empty queries.grep(/FROM ["`]locations["`]/)
   end
 
   test "export reports the records written after each batch" do
@@ -905,12 +955,12 @@ class ImporterTest < ActiveSupport::TestCase
     order_queries = sql_queries { orders = CSV.parse(Arcie::Importer.new(Order).export.read, headers: true) }
 
     assert_equal ["New empty warehouse", "Other warehouse"] * 2, bins.map { |row| row["location_name"] }
-    assert_equal 1, bin_queries.grep(/FROM "locations"/).size
+    assert_equal 1, bin_queries.grep(/FROM ["`]locations["`]/).size
     assert_equal ["Baarn 0", nil, "Baarn 1", nil], orders.map { |row| row["contact_city"] }
     assert_equal %w[1 2 1 2], orders.map { |row| row["order_line_position"] }
-    assert_equal 1, order_queries.grep(/FROM "accounts"/).size
-    assert_equal 1, order_queries.grep(/FROM "contacts"/).size
-    assert_equal 1, order_queries.grep(/FROM "order_lines"/).size
+    assert_equal 1, order_queries.grep(/FROM ["`]accounts["`]/).size
+    assert_equal 1, order_queries.grep(/FROM ["`]contacts["`]/).size
+    assert_equal 1, order_queries.grep(/FROM ["`]order_lines["`]/).size
   end
 
   def sql_queries(&block)

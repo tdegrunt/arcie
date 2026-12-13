@@ -31,4 +31,42 @@ Rake::TestTask.new(:test) do |t|
   t.test_files = FileList["test/**/*_test.rb"]
 end
 
-task :default => :test
+# The tests on each database: SQLite in memory, and the ones the environment has (POSTGRESQL_URL, MYSQL_URL,
+# MARIADB_URL, see .devcontainer/docker-compose.yml)
+DATABASES = {sqlite: nil, postgresql: "POSTGRESQL_URL", mysql: "MYSQL_URL", mariadb: "MARIADB_URL"}
+
+namespace :test do
+  DATABASES.each do |database, url_variable|
+    desc "Run the tests on #{database}"
+    task database do
+      url = url_variable && ENV.fetch(url_variable) { abort "#{url_variable} isn't set: run this in the environment (bin/de exec)" }
+      sh({"DATABASE_URL" => url}, "bundle", "exec", "rake", "test")
+    end
+  end
+
+  desc "Run the tests on every database, and say which fail"
+  task :all do
+    failed = DATABASES.keys.reject do |database|
+      puts "== #{database}"
+      system("bundle", "exec", "rake", "test:#{database}")
+    end
+    abort "Failed on #{failed.join(", ")}" if failed.any?
+  end
+end
+
+desc "Benchmark imports and exports on the database of DATABASE_URL (SQLite in a file by default)"
+task :bench do
+  env = ENV["DATABASE_URL"] ? {} : {"DATABASE_URL" => "sqlite3:tmp/bench.sqlite3"}
+  sh(env, "ruby", "-Ilib", "test/benchmarks/import.rb")
+end
+
+namespace :bench do
+  desc "Benchmark imports and exports on every database of the environment"
+  task :all do
+    DATABASES.each do |database, url_variable|
+      sh({"DATABASE_URL" => url_variable ? ENV.fetch(url_variable) : "sqlite3:tmp/bench.sqlite3"}, "ruby", "-Ilib", "test/benchmarks/import.rb")
+    end
+  end
+end
+
+task default: :test

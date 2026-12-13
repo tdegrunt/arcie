@@ -363,7 +363,8 @@ module Arcie
 
       if object.valid?
         # Upsert the main record, as validated
-        {row_number: row_number, inserted: inserted, attrs: upsert_attributes(object, attrs), nested_records: nested_records}
+        # An existing record's primary key is known already; a new one's comes from writing it
+        {row_number: row_number, inserted: inserted, id: (object.id unless inserted), attrs: upsert_attributes(object, attrs), nested_records: nested_records}
       else
         add_errors(row_number, object.errors.messages)
         # Nested records validated by the parent (has_many defaults, validates_associated)
@@ -396,7 +397,13 @@ module Arcie
     # @param entries [Array<Hash>] Rows returned by {#build_row}
     # @return [void]
     def write_rows(entries)
+      conflict_target = conflict_target?
       entries.group_by { |entry| [entry[:attrs].keys, upsert_unique_by(entry[:attrs])] }.each do |(_columns, unique_by), group|
+        if !conflict_target
+          write_rows_without_conflict_target(group)
+          next
+        end
+
         result = scope_or_model.upsert_all(group.map { |entry| entry[:attrs] }, unique_by: unique_by) # rubocop:disable Rails/SkipsModelValidations
         next if @primary_key_unique_by.blank?
 
@@ -410,7 +417,89 @@ module Arcie
       end
       nested.group_by { |info, attrs| [info[:name], attrs.keys] }.each_value do |group|
         info = group.first.first
-        info[:klass].upsert_all(group.map(&:last), unique_by: info[:unique_by], returning: false) # rubocop:disable Rails/SkipsModelValidations
+        nested_unique_by = info[:unique_by] if conflict_target
+        info[:klass].upsert_all(group.map(&:last), unique_by: nested_unique_by, returning: false) # rubocop:disable Rails/SkipsModelValidations
+      end
+    end
+
+    # Whether the database upserts on a conflict target (+unique_by+): PostgreSQL and SQLite
+    # do, MySQL and MariaDB update a row on a clash with any of its unique keys instead.
+    #
+    # @return [Boolean]
+    def conflict_target?
+      @model.connection.supports_insert_conflict_target?
+    end
+
+    # Writes rows of one set of columns where the database has no conflict target (MySQL,
+    # MariaDB). Existing records, whose primary keys the batch found, are upserted; new ones
+    # are inserted, so a new row that clashes with another record's unique key fails, as it
+    # does with a conflict target, rather than updating that record. Their primary keys come
+    # back with the insert where the database returns them (MariaDB), else they're found by
+    # another uniqueness candidate each row has, or a row without one is inserted by itself.
+    #
+    # @param group [Array<Hash>] Rows returned by {#build_row}, with the same columns
+    # @return [void]
+    def write_rows_without_conflict_target(group)
+      attrs_list = group.map { |entry| entry[:attrs] }
+      # Without a primary key there's no key to report: upsert on whichever unique key matches
+      return scope_or_model.upsert_all(attrs_list, unique_by: nil, returning: false) if @primary_key_unique_by.blank? # rubocop:disable Rails/SkipsModelValidations
+
+      existing, inserted = group.partition { |entry| entry[:id] }
+      scope_or_model.upsert_all(existing.map { |entry| entry[:attrs] }, unique_by: nil, returning: false) if existing.any? # rubocop:disable Rails/SkipsModelValidations
+      insert_new_rows(inserted) if inserted.any?
+    end
+
+    # Inserts new rows' records, and sets the primary keys they got (see
+    # {#write_rows_without_conflict_target}).
+    #
+    # @param entries [Array<Hash>] New rows returned by {#build_row}, with the same columns
+    # @return [void]
+    def insert_new_rows(entries)
+      primary_key = @primary_key_unique_by.first
+      if @model.connection.supports_insert_returning?
+        result = scope_or_model.insert_all!(entries.map { |entry| entry[:attrs] }, returning: [primary_key]) # rubocop:disable Rails/SkipsModelValidations
+        primary_keys = upserted_primary_keys(result, entries.size)
+        return entries.each_with_index { |entry, index| entry[:id] = primary_keys[index] }
+      end
+
+      # A row whose primary key the CSV gives has it, one with another uniqueness candidate is
+      # found by it once inserted, and a row without either is inserted by itself, the one row
+      # whose key the database reports
+      given, others = entries.partition { |entry| entry[:attrs][primary_key].present? }
+      findable, single = others.partition { |entry| candidate_key(entry[:attrs]) }
+      rows = given + findable
+      scope_or_model.insert_all!(rows.map { |entry| entry[:attrs] }) if rows.any? # rubocop:disable Rails/SkipsModelValidations
+      given.each { |entry| entry[:id] = @model.type_for_attribute(primary_key).cast(entry[:attrs][primary_key]) }
+      find_inserted_primary_keys(findable)
+      single.each do |entry|
+        scope_or_model.insert_all!([entry[:attrs]]) # rubocop:disable Rails/SkipsModelValidations
+        entry[:id] = @model.connection.select_value("SELECT LAST_INSERT_ID()")
+      end
+    end
+
+    # The first uniqueness candidate other than the primary key that a row has all values of.
+    #
+    # @param attrs [Hash{Symbol=>Object}] The row's attributes to write
+    # @return [Array(Integer, Array), nil] Its key, see {#unique_keys}
+    def candidate_key(attrs)
+      unique_keys(attrs).find { |index, _values| unique_by[index] != @primary_key_unique_by }
+    end
+
+    # Finds the primary keys of inserted rows by a uniqueness candidate each has, one query
+    # per candidate.
+    #
+    # @param entries [Array<Hash>] Inserted rows, each with a {#candidate_key}
+    # @return [void]
+    def find_inserted_primary_keys(entries)
+      primary_key = @primary_key_unique_by.first
+      entries.group_by { |entry| candidate_key(entry[:attrs]).first }.each do |index, group|
+        unique_attributes = unique_by[index]
+        keys = group.map { |entry| candidate_key(entry[:attrs]).last }
+        condition = unique_attributes.each_with_index.to_h { |attr, position| [attr, keys.map { |values| values[position] }.uniq] }
+        found = scope_or_model.where(condition).pluck(*unique_attributes, primary_key).to_h { |row| [row[0...-1], row.last] }
+        group.each_with_index do |entry, position|
+          entry[:id] = found.fetch(keys[position]) { raise "Unable to find inserted #{@model.model_name.name} primary keys" }
+        end
       end
     end
 

@@ -1,4 +1,5 @@
-ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
+# DATABASE_URL picks another database (see test/compose.yml); by default an in-memory SQLite one
+ActiveRecord::Base.establish_connection(ENV["DATABASE_URL"].presence || {adapter: "sqlite3", database: ":memory:"})
 ActiveRecord::Migration.verbose = false
 
 ActiveRecord::Schema.define do
@@ -62,7 +63,8 @@ ActiveRecord::Schema.define do
     t.string :role
     t.string :state, null: false
     t.references :product
-    t.virtual :label, type: :string, as: "code || ' ' || name", stored: true
+    # MySQL concatenates with CONCAT (its || is OR), the others with ||
+    t.virtual :label, type: :string, as: (connection.adapter_name.match?(/mysql|trilogy/i) ? "CONCAT(code, ' ', name)" : "code || ' ' || name"), stored: true
     t.timestamps
     t.index :code, unique: true
   end

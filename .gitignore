@@ -9,3 +9,7 @@
 /.superpowers/
 /.ruby-lsp/
 /docs/plans/
+.envrc
+mise.local.toml
+.devcontainer/.env
+.devcontainer/de-host/
